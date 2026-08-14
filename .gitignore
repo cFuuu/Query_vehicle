@@ -33,3 +33,6 @@ Thumbs.db
 
 # VS Code
 .vscode/
+
+# Claude Code（個人本地設定，此專案無共用需求；未來要共用設定再移除這行）
+.claude/
