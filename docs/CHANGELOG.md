@@ -128,6 +128,37 @@ DELAY_SEC   = 3.0
 
 ---
 
+## v1.7 — 漸進式寫檔、checkpoint 競態修正、顯示重複車牌數
+
+**變更原因**：output CSV 原本是查完全部才一次寫出，中途中斷會整批遺失；checkpoint 多 thread 同時寫入也有互相覆蓋、讀到寫一半檔案的風險。
+
+**變更內容**：
+- output CSV 改為逐筆 `append` 寫入（progressive write），查一筆存一筆，不用等全部查完
+- checkpoint 改為「先寫暫存檔、再原子性 rename 覆蓋」，避免多 thread 同時寫入造成 race condition 或壞檔
+- 新增 `README.md`，補齊安裝、使用方式、輸出欄位、斷點續跑說明
+- 更新 `.gitignore`，排除大型輸入/輸出資料與 `archive/`
+- 啟動摘要新增「重複車牌」筆數統計（總筆數／無效跳過／重複車牌／不重複車牌）
+
+---
+
+## v1.8 — 中斷安全性、資料保護、查詢加速與診斷改善
+
+**變更原因**：使用者發生兩起資料遺失事件——(1) 對已查完的 input 檔在 checkpoint 遺失的情況下重新執行，`_init_output_file()` 直接把舊的完整結果覆寫成只剩表頭；(2) 查到一半想用 Ctrl+C 中斷，但 Windows 會把中斷訊號直接發給 Playwright 背景瀏覽器程序，導致該程序卡死、終端機整個沒有反應。順便一併處理查詢速度與被限流風險、以及終端機不即時顯示查詢進度的問題。
+
+**變更內容**：
+
+- **檔名流水號保護**（`_resolve_run_paths`）：沒有 checkpoint 但 output 檔已存在（代表上一輪已完成或進度記錄意外遺失）時，自動改用 `_result_2.csv`／`_checkpoint_2.json`／`_query_2.log` 等流水號檔名，絕不覆寫舊結果；有 checkpoint 時仍沿用原檔名續跑。
+- **失敗自動重試**（`RETRY_COUNT`，預設 2 次）：單筆查詢失敗時，`_query_plate` 會自動重試，重試間隔遞增，減少事後還要整批複查的麻煩。
+- **delay 隨機抖動**：`DELAY_SEC` 改成在 ±30% 區間隨機取值（`_jittered_delay`），避免固定節奏被判定為機器流量。
+- **連續失敗自動降速**（`BACKOFF_THRESHOLD` / `BACKOFF_COOLDOWN_SEC`）：單一 thread 連續失敗達門檻時，自動暫停冷卻一段時間再繼續，降低被限流/封鎖的風險。
+- **獨立 append-only log**：新增 `logs/` 目錄，每筆查詢結果即時寫入 `<檔名>_query.log`，與 output CSV、checkpoint 完全獨立，多一份救援管道。
+- **Ctrl+C 安全中斷**：加入 `stop_event` 旗標，worker thread 每查完一筆就檢查是否要停止；重試迴圈內也會檢查，中斷後不會再傻等剩餘的重試。中斷時不會誤將未查詢車牌標記為失敗，也不會清除 checkpoint，確保可正確續查。
+- **中斷收尾逾時保護**：Windows 上 Ctrl+C 會直接連帶影響 Playwright 背景程序，可能導致查詢 thread 卡死無回應。中斷收尾等待加上 40 秒上限，超過即印出警告並用 `os._exit()` 強制結束，不會讓終端機無限期卡住。
+- **stdout 即時輸出**：程式啟動時強制 `sys.stdout.reconfigure(line_buffering=True, write_through=True)`，避免查詢進度被輸出緩衝卡住、看起來像沒有更新。
+- **Windows 下主執行緒等待改為輪詢**：`f.result()` 無 timeout 阻塞等待在 Windows 上會延誤甚至吃掉 Ctrl+C 訊號，改用 `wait(timeout=1.0)` 迴圈輪詢，讓中斷可以即時被偵測到。
+
+---
+
 ## 輸出欄位
 
 | 欄位 | 說明 |

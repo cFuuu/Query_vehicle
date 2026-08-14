@@ -2,25 +2,33 @@
 # =============================================================================
 #  設定區（修改這裡即可）
 # =============================================================================
-INPUT_FILE  = "G_06-03~06-17_V2.csv"  # 只填檔名，檔案需放在 input/ 資料夾
+INPUT_FILE  = "G_2026-08-01.csv"  # 只填檔名，檔案需放在 input/ 資料夾
 # OUTPUT_FILE 會自動命名為「原檔名_result.csv」，不需手動設定
 PLATE_COL   = "Final_License_Plate_Number"      # Excel/CSV 中車牌所在欄位名稱（txt 模式忽略）
-DELAY_SEC   = 2.0                      # 每筆查詢間隔秒數（每個 thread 各自等待）
+DELAY_SEC   = 2.0                      # 每筆查詢平均間隔秒數（每個 thread 各自等待，實際會在 ±30% 內隨機抖動）
 THREADS     = 5                        # 平行查詢數量（建議 3~5，過高有被封風險）
+RETRY_COUNT           = 2              # 單筆查詢失敗時的自動重試次數（不含首次嘗試）
+BACKOFF_THRESHOLD     = 10              # 單一 thread 連續失敗達此次數，視為可能被限流/封鎖
+BACKOFF_COOLDOWN_SEC  = 30             # 觸發降速時，額外暫停的冷卻秒數
 # =============================================================================
 
-import csv, time, re, math, threading, json
+import csv, sys, os, time, re, math, random, threading, json
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 import pandas as pd
 from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
+
+# 強制 stdout 每行即時輸出（不管是不是接到真的終端機，都不會被緩衝卡住不顯示）
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True, write_through=True)
 
 # 專案根目錄（src/ 的上層）
 BASE_DIR   = Path(__file__).parent.parent
 INPUT_DIR  = BASE_DIR / "input"
 OUTPUT_DIR = BASE_DIR / "output"
 TEMP_DIR   = BASE_DIR / "temp"
+LOG_DIR    = BASE_DIR / "logs"
 
 
 # ---------------------------------------------------------------------------
@@ -169,20 +177,47 @@ class PageParser:
 class VehicleQueryRunner:
     """整合讀檔、查詢、分類、寫出的主控制器"""
 
-    def __init__(self, input_file: str, plate_col: str, delay_sec: float, threads: int = 3):
+    def __init__(self, input_file: str, plate_col: str, delay_sec: float, threads: int = 3,
+                 retry_count: int = RETRY_COUNT, backoff_threshold: int = BACKOFF_THRESHOLD,
+                 backoff_cooldown_sec: float = BACKOFF_COOLDOWN_SEC):
         self.input_file  = input_file
         self.plate_col   = plate_col
         self.delay_sec   = delay_sec
         self.threads     = threads
+        self.retry_count           = retry_count
+        self.backoff_threshold     = backoff_threshold
+        self.backoff_cooldown_sec  = backoff_cooldown_sec
         self.classifier  = VehicleClassifier()
         self.parser      = PageParser()
-        # 自動產生輸出檔名：原檔名_result.csv
         src = Path(input_file)
-        self.input_path      = INPUT_DIR  / src.name
-        self.output_file     = str(OUTPUT_DIR / (src.stem + "_result.csv"))
-        self.checkpoint_file = str(TEMP_DIR   / (src.stem + "_checkpoint.json"))
+        self.input_path  = INPUT_DIR / src.name
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         TEMP_DIR.mkdir(parents=True, exist_ok=True)
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        self.output_file, self.checkpoint_file, self.log_file = self._resolve_run_paths(src.stem)
+
+    def _resolve_run_paths(self, stem: str) -> tuple:
+        """決定本次執行要用的 output / checkpoint / log 檔名。
+
+        若已有對應的 checkpoint，代表是「續跑」未完成的進度，沿用原檔名（讓
+        run() 依 checkpoint 內容續查、續寫，log 也接著 append）。若沒有
+        checkpoint 但 output 檔已存在（代表上一輪已完成或曾中途被清掉進度
+        記錄），視為「全新一輪」，自動加上流水號（_result_2.csv、
+        _checkpoint_2.json、_query_2.log...），避免直接覆寫舊結果。
+        """
+        checkpoint_path = TEMP_DIR / f"{stem}_checkpoint.json"
+        output_path     = OUTPUT_DIR / f"{stem}_result.csv"
+        log_path        = LOG_DIR / f"{stem}_query.log"
+        if checkpoint_path.exists():
+            return str(output_path), str(checkpoint_path), str(log_path)
+
+        n = 2
+        while output_path.exists() or checkpoint_path.exists():
+            output_path     = OUTPUT_DIR / f"{stem}_result_{n}.csv"
+            checkpoint_path = TEMP_DIR   / f"{stem}_checkpoint_{n}.json"
+            log_path        = LOG_DIR    / f"{stem}_query_{n}.log"
+            n += 1
+        return str(output_path), str(checkpoint_path), str(log_path)
 
     # 無效車牌判斷（防呆）
     INVALID_PLATES = {"", "0", "00", "000", "0000", "00000", "000000", "null", "none", "nan", "n/a", "-"}
@@ -263,10 +298,14 @@ class VehicleQueryRunner:
 
         # 將車牌平均分配給各 thread
         n = self.threads
+        stop_event = threading.Event()
+        interrupted = False
         if unique_plates:
             chunk_size = math.ceil(len(unique_plates) / n)
             chunks = [unique_plates[i:i+chunk_size] for i in range(0, len(unique_plates), chunk_size)]
-            print(f"啟動 {len(chunks)} 個平行查詢 thread...\n")
+            print(f"啟動 {len(chunks)} 個平行查詢 thread...")
+            print("（可隨時按 Ctrl+C 安全中斷：會等目前查詢中的那幾筆完成即可停止，"
+                  "已存的進度不會遺失，之後重跑同一個檔案會自動接著查。）\n")
             with ThreadPoolExecutor(max_workers=len(chunks)) as executor:
                 futures = [
                     executor.submit(
@@ -281,13 +320,62 @@ class VehicleQueryRunner:
                         write_lock,
                         counter,
                         len(unique_plates),
+                        stop_event,
                     )
                     for chunk in chunks
                 ]
-                for f in futures:
-                    f.result()  # 等待所有 thread 完成，並傳遞例外
+                try:
+                    # 用「短 timeout 輪詢」取代無限期阻塞的 f.result()：
+                    # Windows 上，主執行緒卡在無 timeout 的阻塞等待時，Ctrl+C 往往要很久
+                    # 才會被偵測到（甚至偵測不到）。每 1 秒醒來檢查一次，才能讓
+                    # KeyboardInterrupt 即時被拋出、印出提示。
+                    while True:
+                        _, not_done = wait_futures(futures, timeout=1.0)
+                        if not not_done:
+                            break
+                    for f in futures:
+                        f.result()  # 全部完成後取值，若 thread 內有未預期例外會在此重新拋出
+                except KeyboardInterrupt:
+                    interrupted = True
+                    print("\n\n收到中斷指令 (Ctrl+C)，正在安全停止所有查詢 thread（最多等目前這一筆查完，請稍候）...")
+                    stop_event.set()
+
+                    # Windows 按 Ctrl+C 時，訊號會直接同時發給整個主控台的子程序群組，
+                    # 包含 Playwright 背後的瀏覽器/driver 程序；它們可能因此卡在半掛掉、
+                    # 沒回應的狀態，導致 thread 永遠等不到收尾。所以這裡改成有上限的等待，
+                    # 超過時間就直接強制結束，不要讓終端機真的卡死。
+                    FORCE_EXIT_TIMEOUT_SEC = 40
+                    shutdown_start = time.time()
+                    stuck = False
+                    while True:
+                        _, not_done = wait_futures(futures, timeout=1.0)
+                        if not not_done:
+                            break
+                        if time.time() - shutdown_start > FORCE_EXIT_TIMEOUT_SEC:
+                            stuck = True
+                            break
+
+                    if stuck:
+                        print(f"\n⚠️ 已等待超過 {FORCE_EXIT_TIMEOUT_SEC} 秒仍有查詢 thread 沒有回應"
+                              "（常見原因：Windows 的 Ctrl+C 會把中斷訊號直接發給背景瀏覽器程序，"
+                              "使它卡在無法回應的狀態）。")
+                        print("目前為止的查詢結果都已安全存檔，直接強制結束程式；"
+                              "若工作管理員裡還看得到殘留的 chrome/node 背景程序，可以手動關掉它們，不影響已存的資料。")
+                        sys.stdout.flush()
+                        os._exit(1)
+
+                    for f in futures:
+                        try:
+                            f.result()
+                        except Exception:
+                            pass
+                    print("已安全停止，目前為止的查詢結果都已存檔（output/checkpoint/log 皆已落盤）。")
+                    print("之後重跑同一個檔案會自動從中斷處繼續，不會重查也不會遺漏。")
         else:
             print("所有車牌均已從進度記錄恢復，跳過查詢階段。\n")
+
+        if interrupted:
+            return
 
         # 補寫尚未落盤的列（理論上不多，保險補齊）
         final_rows = []
@@ -314,7 +402,7 @@ class VehicleQueryRunner:
     def _worker(self, plates_chunk: list, records: list, output_cols: list,
                 plate_to_record_indexes: dict, written_indexes: set,
                 cache: dict, lock: threading.Lock, write_lock: threading.Lock,
-                counter: list, total_unique: int):
+                counter: list, total_unique: int, stop_event: threading.Event):
         """每個 thread 獨立啟動自己的瀏覽器，處理分配到的車牌清單"""
         stealth = Stealth()
         with sync_playwright() as p:
@@ -334,14 +422,19 @@ class VehicleQueryRunner:
             page = context.new_page()
             stealth.apply_stealth_sync(page)
 
+            consecutive_fail = 0
             for plate in plates_chunk:
-                model, result = self._query_plate(page, plate)
+                if stop_event.is_set():
+                    break
+                model, result = self._query_plate(page, plate, stop_event)
+                consecutive_fail = consecutive_fail + 1 if result == "查詢失敗" else 0
                 # 先在鎖內更新共享狀態，再複製快照供 checkpoint 寫入
                 with lock:
                     cache[plate] = (model, result)
                     counter[0] += 1
                     flag = "✅" if result == "是" else ""
                     print(f"[{counter[0]:3}/{total_unique}] {plate:<18} | {model:<35} | {result} {flag}")
+                    self._append_log(plate, model, result)
 
                     rows_to_write = []
                     for idx in plate_to_record_indexes.get(plate, []):
@@ -362,9 +455,25 @@ class VehicleQueryRunner:
                 except Exception as e:
                     # checkpoint 失敗不應中斷查詢；下次成功時仍會覆蓋成最新進度
                     print(f"⚠️ checkpoint 寫入失敗：{str(e)[:80]}")
-                time.sleep(self.delay_sec)
+
+                if consecutive_fail >= self.backoff_threshold:
+                    print(f"⚠️ 連續 {consecutive_fail} 筆查詢失敗，疑似被限流，暫停 {self.backoff_cooldown_sec:.0f} 秒降溫...")
+                    stop_event.wait(self.backoff_cooldown_sec)  # 用 Event.wait 取代 sleep，中斷訊號可立即打斷等待
+                    consecutive_fail = 0
+                else:
+                    stop_event.wait(self._jittered_delay())
 
             browser.close()
+
+    def _jittered_delay(self) -> float:
+        """在設定的 delay_sec 上下 ±30% 隨機抖動，避免固定節奏被判定為機器流量。"""
+        return random.uniform(self.delay_sec * 0.7, self.delay_sec * 1.3)
+
+    def _append_log(self, plate: str, model: str, result: str):
+        """將每筆查詢結果即時 append 到獨立 log 檔，即使 output/checkpoint 又出意外也能從這裡救回資料。"""
+        line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} | {plate} | {model} | {result}\n"
+        with open(self.log_file, "a", encoding="utf-8") as f:
+            f.write(line)
 
     def _save_checkpoint(self, cache_snapshot: dict):
         """將目前 cache 寫入進度記錄檔（每筆查詢後呼叫）"""
@@ -386,19 +495,32 @@ class VehicleQueryRunner:
             w = csv.DictWriter(f, fieldnames=fieldnames, quoting=csv.QUOTE_ALL)
             w.writerows(rows)
 
-    def _query_plate(self, page, plate: str) -> tuple:
-        """查詢單一車牌，回傳 (vehicle_model, is_target)"""
-        try:
-            page.goto(
-                f"https://vehicleinfo.app/rc-details/{plate}?rc_no={plate}",
-                wait_until="networkidle", timeout=25000
-            )
-            page.wait_for_timeout(2000)
-            content = page.inner_text("body")
-            model = self.parser.extract_model(content, plate)
-            return model, self.classifier.classify(model)
-        except Exception as e:
-            return str(e)[:50], "查詢失敗"
+    def _query_plate(self, page, plate: str, stop_event: threading.Event = None) -> tuple:
+        """查詢單一車牌，回傳 (vehicle_model, is_target)；失敗時依 retry_count 自動重試。
+
+        若 stop_event 已被設定（使用者按了 Ctrl+C），不會再進行下一次重試，直接回傳，
+        避免中斷後還要傻等最多 3 次 x 25 秒的重試才停下來。當下正在進行中的那一次
+        page.goto() 仍無法從外部中途打斷（Playwright 的限制），最壞情況只會卡在
+        「目前這一次」的 timeout（最多 25 秒），不會再疊加後面的重試時間。
+        """
+        last_err = ""
+        for attempt in range(self.retry_count + 1):
+            if stop_event is not None and stop_event.is_set():
+                break
+            try:
+                page.goto(
+                    f"https://vehicleinfo.app/rc-details/{plate}?rc_no={plate}",
+                    wait_until="networkidle", timeout=25000
+                )
+                page.wait_for_timeout(2000)
+                content = page.inner_text("body")
+                model = self.parser.extract_model(content, plate)
+                return model, self.classifier.classify(model)
+            except Exception as e:
+                last_err = str(e)[:50]
+                if attempt < self.retry_count and not (stop_event is not None and stop_event.is_set()):
+                    time.sleep(2 + attempt)  # 重試前短暫等待，逐次拉長
+        return last_err, "查詢失敗"
 
     def _print_summary(self, start_time: float):
         elapsed = int(time.time() - start_time)
@@ -422,9 +544,12 @@ class VehicleQueryRunner:
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
     runner = VehicleQueryRunner(
-        input_file  = INPUT_FILE,
-        plate_col   = PLATE_COL,
-        delay_sec   = DELAY_SEC,
-        threads     = THREADS,
+        input_file           = INPUT_FILE,
+        plate_col            = PLATE_COL,
+        delay_sec            = DELAY_SEC,
+        threads              = THREADS,
+        retry_count          = RETRY_COUNT,
+        backoff_threshold    = BACKOFF_THRESHOLD,
+        backoff_cooldown_sec = BACKOFF_COOLDOWN_SEC,
     )
     runner.run()

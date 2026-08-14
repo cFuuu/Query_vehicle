@@ -16,6 +16,9 @@ playwright-report/
 # 暫存與 checkpoint
 temp/
 
+# 查詢紀錄 log（大量、可重產）
+logs/
+
 # 輸入 / 輸出資料檔（不追蹤大型資料）
 output/*.csv
 output/*.xlsx
