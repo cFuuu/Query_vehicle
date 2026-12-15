@@ -19,9 +19,10 @@ import pandas as pd
 from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
 
-# 強制 stdout 每行即時輸出（不管是不是接到真的終端機，都不會被緩衝卡住不顯示）
+# 強制 stdout 每行即時輸出（不管是不是接到真的終端機，都不會被緩衝卡住不顯示）；
+# 並固定用 UTF-8：輸出被導向檔案/管線時 Windows 預設是 cp950，印 emoji（✅⚠️）會直接崩潰
 if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(line_buffering=True, write_through=True)
+    sys.stdout.reconfigure(encoding="utf-8", line_buffering=True, write_through=True)
 
 # 專案根目錄（src/ 的上層）
 BASE_DIR   = Path(__file__).parent.parent
@@ -174,6 +175,10 @@ class PageParser:
 # ---------------------------------------------------------------------------
 # 4. 查詢主程式
 # ---------------------------------------------------------------------------
+class LoginRequiredError(Exception):
+    """查詢頁被導向登入頁（網站改版或要求登入），繼續查只會得到假的「無資料」。"""
+
+
 class VehicleQueryRunner:
     """整合讀檔、查詢、分類、寫出的主控制器"""
 
@@ -299,6 +304,7 @@ class VehicleQueryRunner:
         # 將車牌平均分配給各 thread
         n = self.threads
         stop_event = threading.Event()
+        self.login_required = threading.Event()
         interrupted = False
         if unique_plates:
             chunk_size = math.ceil(len(unique_plates) / n)
@@ -374,6 +380,18 @@ class VehicleQueryRunner:
         else:
             print("所有車牌均已從進度記錄恢復，跳過查詢階段。\n")
 
+        if self.login_required.is_set():
+            print("\n" + "=" * 50)
+            print("⛔ 查詢頁被導向 vehicleinfo.app 的登入頁（/garage/），已停止所有查詢。")
+            print("   網站目前要求登入才能查 RC 資料，繼續跑只會把每筆都誤判成「無資料」。")
+            if Path(self.checkpoint_file).exists():
+                print("   被擋下的車牌沒有寫入結果，進度記錄已保留；問題排除後重跑同一個檔案即可接續。")
+                print(f"   已完成的部分結果：{self.output_file}")
+            else:
+                print("   沒有任何車牌查詢成功，結果檔只有表頭，可直接刪除：")
+                print(f"   {self.output_file}")
+            return
+
         if interrupted:
             return
 
@@ -426,7 +444,13 @@ class VehicleQueryRunner:
             for plate in plates_chunk:
                 if stop_event.is_set():
                     break
-                model, result = self._query_plate(page, plate, stop_event)
+                try:
+                    model, result = self._query_plate(page, plate, stop_event)
+                except LoginRequiredError:
+                    # 不寫入結果、不存 checkpoint，讓這筆之後重跑時會再查一次
+                    self.login_required.set()
+                    stop_event.set()
+                    break
                 consecutive_fail = consecutive_fail + 1 if result == "查詢失敗" else 0
                 # 先在鎖內更新共享狀態，再複製快照供 checkpoint 寫入
                 with lock:
@@ -512,10 +536,14 @@ class VehicleQueryRunner:
                     f"https://vehicleinfo.app/rc-details/{plate}?rc_no={plate}",
                     wait_until="networkidle", timeout=25000
                 )
+                if "/garage/" in page.url:
+                    raise LoginRequiredError(page.url)
                 page.wait_for_timeout(2000)
                 content = page.inner_text("body")
                 model = self.parser.extract_model(content, plate)
                 return model, self.classifier.classify(model)
+            except LoginRequiredError:
+                raise  # 被導向登入頁時重試也沒用，直接往上拋讓整批停止
             except Exception as e:
                 last_err = str(e)[:50]
                 if attempt < self.retry_count and not (stop_event is not None and stop_event.is_set()):
