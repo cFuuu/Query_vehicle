@@ -20,11 +20,12 @@ temp/
 logs/
 
 # 輸入 / 輸出資料檔（不追蹤大型資料）
-output/*.csv
-output/*.xlsx
-input/*.csv
-input/*.xlsx
-input/*.xls
+output/**/*.csv
+output/**/*.xlsx
+output/**/*.zip
+input/**/*.csv
+input/**/*.xlsx
+input/**/*.xls
 archive/
 
 # OS
