@@ -1,23 +1,39 @@
 """Remove duplicate license plates from a target list CSV, keeping only one row per plate.
 
-Set INPUT_PATH / OUTPUT_PATH below, then run:
+Run with explicit paths:
+    python dedupe_target_list.py <input.csv> <output.csv>
+
+Or edit INPUT_PATH / OUTPUT_PATH below and run with no arguments:
     python dedupe_target_list.py
 
 When duplicates exist for the same Final_License_Plate_Number, the row with the
 highest `count` value is kept.
 """
 import csv
+import sys
 from pathlib import Path
 
-INPUT_PATH = Path("../input/tuktuk/G_20260801_tuktuk.csv")
-OUTPUT_PATH = Path("../output/tuktuk/G_20260801_tuktuk_result.csv")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+INPUT_PATH = PROJECT_ROOT / "input/tutu/C_20260801_tutu.csv"
+OUTPUT_PATH = PROJECT_ROOT / "output/tutu/C_20260801_tutu_result.csv"
+
+
+def _read_rows(input_path: Path):
+    for encoding in ("utf-8-sig", "big5", "cp950"):
+        try:
+            with input_path.open("r", encoding=encoding, newline="") as f:
+                reader = csv.DictReader(f)
+                fieldnames = reader.fieldnames
+                rows = list(reader)
+            return fieldnames, rows
+        except UnicodeDecodeError:
+            continue
+    raise UnicodeDecodeError("utf-8-sig/big5/cp950", b"", 0, 1, f"Could not decode {input_path}")
 
 
 def dedupe(input_path: Path, output_path: Path) -> None:
-    with input_path.open("r", encoding="utf-8-sig", newline="") as f:
-        reader = csv.DictReader(f)
-        fieldnames = reader.fieldnames
-        rows = list(reader)
+    fieldnames, rows = _read_rows(input_path)
 
     best_by_plate = {}
     order = []
@@ -49,4 +65,7 @@ def dedupe(input_path: Path, output_path: Path) -> None:
 
 
 if __name__ == "__main__":
-    dedupe(INPUT_PATH, OUTPUT_PATH)
+    if len(sys.argv) == 3:
+        dedupe(Path(sys.argv[1]), Path(sys.argv[2]))
+    else:
+        dedupe(INPUT_PATH, OUTPUT_PATH)
