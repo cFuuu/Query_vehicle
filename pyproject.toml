@@ -1,0 +1,11 @@
+[project]
+name = "query-vehicles"
+version = "1.9.0"
+description = "批次查詢車牌資訊並判斷是否為二/三輪車"
+requires-python = ">=3.13"
+dependencies = [
+    "openpyxl>=3.1.5",
+    "pandas>=3.1.2",
+    "playwright>=1.66.0",
+    "playwright-stealth>=2",
+]

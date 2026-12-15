@@ -18,7 +18,7 @@
 
 ```text
 Query_vehicles/
-├── src/       # 主程式（query_vehicles.py）
+├── src/       # 主程式（query_vehicles.py、dedupe_target_list.py）
 ├── input/     # 輸入檔案
 ├── output/    # 輸出結果
 ├── temp/      # checkpoint 暫存
@@ -28,22 +28,25 @@ Query_vehicles/
 
 ## 執行環境
 
-- Python 3.9+
+- Python 3.13+
+- [uv](https://docs.astral.sh/uv/)（管理 Python 版本與套件）
 - Windows / macOS / Linux（目前主要在 Windows 使用）
 
 ## 安裝步驟
 
-1. 安裝 Python 套件：
+1. 在專案根目錄建立環境並安裝套件（依 `uv.lock` 鎖定版本，會自動下載 Python 3.13）：
 
 ```bash
-pip install pandas openpyxl playwright playwright-stealth
+uv sync
 ```
 
 2. 安裝 Playwright 瀏覽器：
 
 ```bash
-playwright install chromium
+uv run playwright install chromium
 ```
+
+新增或升級套件請用 `uv add <套件>` / `uv lock --upgrade`，不要直接 `pip install`。
 
 ## 使用方式
 
@@ -60,7 +63,7 @@ THREADS    = 5
 3. 在專案根目錄執行：
 
 ```bash
-python src/query_vehicles.py
+uv run python src/query_vehicles.py
 ```
 
 ## 輸出說明

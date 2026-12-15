@@ -159,6 +159,19 @@ DELAY_SEC   = 3.0
 
 ---
 
+## v1.9 — 改用 uv 管理環境（Python 3.13+）
+
+**變更原因**：專案原本沒有依賴清單，套件裝在哪個環境、裝哪個版本都靠手動記，換電腦不易重建。改用 uv 鎖定 Python 版本與套件版本，`uv sync` 一個指令就能重建相同環境。
+
+**變更內容**：
+
+- 新增 `pyproject.toml`、`uv.lock`、`.python-version`，Python 最低版本提升為 3.13。
+- 依賴：`pandas`、`openpyxl`、`playwright`、`playwright-stealth>=2`（程式使用 2.x 的 `Stealth` API）。
+- pandas 由 2.x 升至 3.x；程式只用到 `read_csv` / `read_excel` / `to_dict`，已驗證讀出的值仍為一般 `str`，行為不變。
+- README 安裝與執行步驟改為 `uv sync`、`uv run`。
+
+---
+
 ## 輸出欄位
 
 | 欄位 | 說明 |
